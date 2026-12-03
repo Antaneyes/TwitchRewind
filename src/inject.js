@@ -17,7 +17,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const state = {
-    enabled: true,
+    enabled: document.documentElement.dataset.trEnabled !== 'false',
     channel: null,
     vodId: null,
     vodCreatedAt: null,
@@ -34,6 +34,7 @@
     pendingSeek: null,     // seek requested while a load is in flight
     rewindSeq: 0,          // bumped by goLive so an in-flight rewind load knows it was cancelled
     vodMisses: 0,          // consecutive VOD checks that found no recording
+    pausedAt: null,        // stream time (s) when live playback was paused, to resume there
   };
 
   // ─── Utilities ──────────────────────────────────────────────────────────────
@@ -148,13 +149,25 @@
   async function findDirectVodUrl(vodId) {
     const meta = await fetchVodMetadata(vodId);
     if (!meta?.seekPreviewsURL) return null;
-    for (const q of VOD_QUALITIES) {
-      const url = buildDirectVodUrl(meta, vodId, q);
-      if (!url) continue;
-      try {
-        const res = await fetchWithTimeout(url, { method: 'HEAD' });
-        if (res.ok) { log('Direct CDN quality found:', q); return url; }
-      } catch (_) {}
+    // Probe all qualities in parallel using GET (Twitch's CDN blocks cross-origin HEAD)
+    const results = await Promise.all(
+      VOD_QUALITIES.map(async (q) => {
+        const url = buildDirectVodUrl(meta, vodId, q);
+        if (!url) return null;
+        try {
+          const res = await fetchWithTimeout(url);
+          if (!res.ok) return null;
+          const txt = await res.text();
+          return txt.includes('.ts') || txt.includes('.mp4') ? { q, url } : null;
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+    const found = results.find(Boolean);
+    if (found) {
+      log('Direct CDN quality found:', found.q);
+      return found.url;
     }
     return null;
   }
@@ -223,6 +236,49 @@
 
   // ─── Quality switching (intercept Twitch's native quality menu) ─────────
 
+  // Pick the hls.js level index matching a Twitch quality menu label.
+  // Returns -1 for Auto, a level index, or null if the label isn't recognized.
+  function selectQualityLevel(levels, rawText) {
+    if (!levels || !levels.length) return null;
+    const text = rawText.trim().toLowerCase();
+    if (text.includes('auto')) return -1;
+
+    const highestIdx = () => {
+      let best = 0;
+      for (let i = 1; i < levels.length; i++) {
+        const a = levels[i], b = levels[best];
+        if ((a.height || 0) > (b.height || 0) ||
+            ((a.height || 0) === (b.height || 0) && (a.bitrate || 0) > (b.bitrate || 0))) {
+          best = i;
+        }
+      }
+      return best;
+    };
+
+    // Parse resolution and optional framerate from labels like "1080p60 (Source)", "720p30"
+    const match = text.match(/(\d{3,4})p(\d{2,3})?/);
+    if (!match) return text.includes('source') ? highestIdx() : null;
+
+    const targetHeight = parseInt(match[1], 10);
+    const targetFps = match[2] ? parseInt(match[2], 10) : null;
+
+    let bestIdx = -1;
+    let bestScore = -1;
+    for (let i = 0; i < levels.length; i++) {
+      if (levels[i].height !== targetHeight) continue;
+      const fps = levels[i].frameRate || 0;
+      const fpsMatch = targetFps && fps && Math.abs(fps - targetFps) <= 5 ? 1 : 0;
+      const score = fpsMatch * 1e12 + (levels[i].bitrate || 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx === -1 && text.includes('source')) return highestIdx();
+    return bestIdx === -1 ? null : bestIdx;
+  }
+
   function hookQualityMenu() {
     // Intercept clicks on quality options in Twitch's settings panel
     document.addEventListener('click', (e) => {
@@ -233,37 +289,15 @@
                    e.target.closest('[data-a-target^="player-settings-submenu-quality-option"]');
       if (!item) return;
 
-      const text = item.textContent.trim().toLowerCase();
       const hls = state.hlsInstance;
-      const levels = hls.levels;
-      if (!levels || !levels.length) return;
+      const idx = selectQualityLevel(hls.levels, item.textContent);
+      if (idx === null) return;
 
-      // "auto" → automatic quality
-      if (text.includes('auto')) {
-        hls.currentLevel = -1;
+      hls.currentLevel = idx;
+      if (idx === -1) {
         log('Quality → Auto');
-        return;
-      }
-
-      // Parse resolution from text like "1080p60", "720p60 (Source)", "480p30"
-      const match = text.match(/(\d{3,4})p/);
-      if (!match) return;
-      const targetHeight = parseInt(match[1], 10);
-
-      // Find matching HLS level by height
-      let bestIdx = -1;
-      for (let i = 0; i < levels.length; i++) {
-        if (levels[i].height === targetHeight) { bestIdx = i; break; }
-      }
-
-      // If "source" in text, pick highest quality
-      if (bestIdx === -1 && text.includes('source')) {
-        bestIdx = 0; // levels[0] is typically the highest quality
-      }
-
-      if (bestIdx !== -1) {
-        hls.currentLevel = bestIdx;
-        log('Quality →', levels[bestIdx].height + 'p @', Math.round(levels[bestIdx].bitrate / 1000) + 'kbps');
+      } else {
+        log('Quality →', hls.levels[idx].height + 'p @', Math.round(hls.levels[idx].bitrate / 1000) + 'kbps');
       }
     }, true);
   }
@@ -1034,11 +1068,10 @@
     curLabel.textContent = formatTime(elapsed());
 
     // Re-injection can happen mid-rewind, so start from the current state
-    const liveLabel = document.createElement('div');
+    const liveLabel = document.createElement('button');
+    liveLabel.type = 'button';
     liveLabel.id = 'tr-live-label';
     liveLabel.className = state.isRewinding ? 'tr-live-label' : 'tr-live-label tr-live-label--at-live';
-    liveLabel.tabIndex = 0;
-    liveLabel.setAttribute('role', 'button');
     liveLabel.setAttribute('aria-label', 'Skip to Live');
 
     const liveText = document.createElement('span');
@@ -1152,6 +1185,8 @@
   // Twitch's own seekbar showed up: hand the player back. The watchdog keeps
   // running, so the controls come back if Twitch's seekbar goes away
   function stepAside() {
+    state.pausedAt = null;
+    detachPauseListener();
     if (state.isRewinding || state.loadingRewind) goLive();
     document.getElementById('tr-seekbar-area')?.remove();
     state.ui = {};
@@ -1234,12 +1269,15 @@
     const area = state.ui.seekArea;
     if (controls && !(area?.isConnected && controls.contains(area))) injectControls(controls);
 
+    const nv = twitchVideo();
+    if (nv && nv !== pauseListenerVideo) attachPauseListener(nv);
+
     if (state.isRewinding) {
       // muteNative()'s observer is bound to the container the rewind started
       // in; if Twitch replaced it, a new native <video> must still be muted
-      const nv = twitchVideo();
       if (nv && nv !== mutedVideoRef) attachMuteListener(nv);
       if (state.vodVideo && !state.vodVideo.isConnected) reattachVodVideo();
+      syncFfzAudio();
       updatePlayPauseIcon(); // Twitch may have swapped the icon back
     }
   }
@@ -1307,6 +1345,21 @@
 
   // ─── Pre-load VOD (fetch URL + HLS manifest in background) ────────────────
 
+  function createHls(startPosition, autoStartLoad = true) {
+    return new Hls({
+      maxBufferLength: 30,
+      maxMaxBufferLength: 120,
+      startPosition,
+      autoStartLoad,
+      // Rewrite DMCA-muted segment URLs (-unmuted -> -muted) in hls.js XHRs
+      xhrSetup: (xhr, url) => {
+        if (url.includes('-unmuted')) {
+          xhr.open('GET', url.replace(/-unmuted/g, '-muted'), true);
+        }
+      },
+    });
+  }
+
   async function preloadVod() {
     // Never replace an existing instance: it may be serving the active rewind.
     // A broken one is cleared by dropHls(), and the next poll preloads again
@@ -1324,13 +1377,14 @@
 
       state.vodUrl = url;
 
-      // Pre-create HLS instance and load manifest
+      // Pre-create HLS instance and load manifest only (autoStartLoad: false
+      // avoids downloading segments in the background until the user rewinds)
       if (typeof Hls === 'undefined' || !Hls.isSupported()) return;
 
       const video = ensureVodVideo();
       if (!video) return;
 
-      const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 120, startPosition: -1 });
+      const hls = createHls(-1, false);
       state.hlsInstance = hls;
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -1342,11 +1396,6 @@
 
       hls.loadSource(url);
       hls.attachMedia(video);
-
-      // Pause immediately — we just want the manifest, not buffering
-      video.addEventListener('loadedmetadata', () => {
-        if (!state.isRewinding) video.pause();
-      }, { once: true });
     } catch (e) {
       log('Pre-load failed:', e);
     } finally {
@@ -1361,7 +1410,12 @@
     // Ads only block *starting* a rewind; seeking within one keeps working
     if (!state.vodId || (!state.isRewinding && isAdPlaying())) return;
 
-    const maxSeek = Math.max(0, elapsed() - MIN_REWIND_SEC);
+    state.pausedAt = null;
+    const total = elapsed();
+    const vodEdge = state.vodVideo && Number.isFinite(state.vodVideo.duration) && state.vodVideo.duration > 0
+      ? Math.max(0, state.vodVideo.duration - 2)
+      : 0;
+    const maxSeek = Math.min(total, Math.max(0, total - MIN_REWIND_SEC, vodEdge));
     seekTo = Math.max(0, Math.min(seekTo, maxSeek));
 
     // Already rewinding — just seek, or queue it while the manifest loads
@@ -1383,6 +1437,7 @@
     if (state.hlsReady && state.hlsInstance && state.vodVideo) {
       if (!state.vodVideo.isConnected && !reattachVodVideo()) return;
       syncVodVolume();
+      state.hlsInstance.startLoad(seekTo);
       state.vodVideo.currentTime = seekTo;
       showVodVideo();
       state.vodVideo.play().catch(() => {});
@@ -1420,7 +1475,7 @@
       // A seek made while the URL was resolving wins over the original target
       const start = state.pendingSeek ?? seekTo;
       state.pendingSeek = null;
-      const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 120, startPosition: start });
+      const hls = createHls(start, true);
       state.hlsInstance = hls;
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -1502,6 +1557,87 @@
     state.vodUrl = null;
   }
 
+  // ─── FFZ audio compressor sync ───────────────────────────────────────────
+  // FrankerFaceZ attaches its Web Audio DynamicsCompressorNode (and optional
+  // GainNode) directly to Twitch's native <video> via _ffz_context,
+  // _ffz_compressor, _ffz_gain and _ffz_compressed. Because rewind plays in a
+  // second <video>, it would otherwise bypass FFZ's compressor and sound much
+  // quieter. Route vodVideo through FFZ's own AudioContext + compressor node
+  // whenever FFZ compression is active (or mirror its params if FFZ reset its
+  // AudioContext after vodVideo was already bound to an earlier context).
+
+  function syncFfzAudio() {
+    const vod = state.vodVideo;
+    const nv = twitchVideo();
+    if (!vod || !nv) return;
+
+    const ffzCtx = nv._ffz_context;
+    const ffzComp = nv._ffz_compressor;
+    const compressed = !!nv._ffz_compressed;
+
+    // Never bind vodVideo to Web Audio unless FFZ's compressor is actually active
+    // (or we already bound it earlier and need to bypass/reconnect on toggle).
+    if (!vod._trAudioSrc) {
+      if (!compressed || !ffzCtx || !ffzComp) return;
+      try {
+        vod._trAudioSrc = ffzCtx.createMediaElementSource(vod);
+        vod._trAudioCtx = ffzCtx;
+        vod._trAudioTarget = null;
+      } catch (e) {
+        log('FFZ audio hook failed:', e);
+        return;
+      }
+    }
+
+    const ctx = vod._trAudioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+    // Happy path: vodVideo shares FFZ's current AudioContext — route straight
+    // into FFZ's DynamicsCompressorNode (which already feeds FFZ's GainNode if
+    // enabled) when active, or straight to ctx.destination when bypassed.
+    if (ffzCtx === ctx && ffzComp) {
+      const wantTarget = compressed ? ffzComp : ctx.destination;
+      if (vod._trAudioTarget !== wantTarget) {
+        try { vod._trAudioSrc.disconnect(); } catch (_) {}
+        try {
+          vod._trAudioSrc.connect(wantTarget);
+          vod._trAudioTarget = wantTarget;
+        } catch (e) {
+          log('FFZ audio route failed:', e);
+        }
+      }
+      return;
+    }
+
+    // Fallback: FFZ created a new AudioContext after vodVideo was already bound
+    // to an older one (a <video> can only have one MediaElementAudioSourceNode).
+    // Mirror FFZ's compressor + gain settings in vodVideo's existing context.
+    if (compressed && ffzComp) {
+      if (!vod._trFallbackComp) {
+        vod._trFallbackComp = ctx.createDynamicsCompressor();
+        vod._trFallbackGain = ctx.createGain();
+        vod._trFallbackComp.connect(vod._trFallbackGain);
+        vod._trFallbackGain.connect(ctx.destination);
+      }
+      const c = vod._trFallbackComp;
+      c.threshold.value = ffzComp.threshold.value;
+      c.knee.value = ffzComp.knee.value;
+      c.ratio.value = ffzComp.ratio.value;
+      c.attack.value = ffzComp.attack.value;
+      c.release.value = ffzComp.release.value;
+      vod._trFallbackGain.gain.value = nv._ffz_gain ? nv._ffz_gain.gain.value : 1;
+      if (vod._trAudioTarget !== c) {
+        try { vod._trAudioSrc.disconnect(); } catch (_) {}
+        vod._trAudioSrc.connect(c);
+        vod._trAudioTarget = c;
+      }
+    } else if (vod._trAudioTarget !== ctx.destination) {
+      try { vod._trAudioSrc.disconnect(); } catch (_) {}
+      vod._trAudioSrc.connect(ctx.destination);
+      vod._trAudioTarget = ctx.destination;
+    }
+  }
+
   // ─── Volume sync (match VOD volume to native) ─────────────────────────────
 
   function syncVodVolume() {
@@ -1510,6 +1646,7 @@
     const vol = nv?._trSavedVolume ?? nv?.volume ?? 1;
     state.vodVideo.volume = vol;
     state.vodVideo.muted = nv?.muted ?? false;
+    syncFfzAudio();
   }
 
   function hookVolumeSlider() {
@@ -1596,13 +1733,60 @@
     if (videoObserver) { videoObserver.disconnect(); videoObserver = null; }
   }
 
+  // ─── Live pause-and-resume (DVR) ───────────────────────────────────────────
+  // Pausing a live stream records the stream time; resuming switches into
+  // rewind at that timestamp instead of jumping straight to the live edge.
+
+  const MIN_PAUSE_REWIND_SEC = 2;
+  let pauseListenerVideo = null;
+
+  function onNativePause() {
+    if (!state.enabled || !state.vodId || state.isRewinding || state.loadingRewind || isAdPlaying()) return;
+    const t = elapsed();
+    if (t <= 0) return;
+    state.pausedAt = t;
+    log('Live paused at', formatTime(t));
+    updateSeek();
+  }
+
+  function onNativePlay() {
+    if (state.pausedAt === null || state.isRewinding || state.loadingRewind || !state.vodId || isAdPlaying()) return;
+    const resumeAt = state.pausedAt;
+    state.pausedAt = null;
+    if (elapsed() - resumeAt < MIN_PAUSE_REWIND_SEC) {
+      updateSeek();
+      return;
+    }
+    log('Resuming from paused position:', formatTime(resumeAt));
+    startRewind(resumeAt);
+  }
+
+  function attachPauseListener(vid) {
+    if (pauseListenerVideo === vid) return;
+    detachPauseListener();
+    vid.addEventListener('pause', onNativePause);
+    vid.addEventListener('play', onNativePlay);
+    pauseListenerVideo = vid;
+  }
+
+  function detachPauseListener() {
+    if (pauseListenerVideo) {
+      pauseListenerVideo.removeEventListener('pause', onNativePause);
+      pauseListenerVideo.removeEventListener('play', onNativePlay);
+      pauseListenerVideo = null;
+    }
+  }
+
   function goLive() {
     log('Back to live');
     state.isRewinding = false;
+    state.pausedAt = null;
     state.pendingSeek = null;
     state.rewindSeq++; // cancels a rewind load still in flight
 
-    // Pause and hide VOD video (keep HLS alive for instant re-rewind)
+    // Pause and hide VOD video, and stop background HLS segment/playlist loading
+    // (keep the parsed manifest warm for instant re-rewind via startLoad)
+    if (state.hlsInstance) state.hlsInstance.stopLoad();
     if (state.vodVideo) {
       state.vodVideo.pause();
       state.vodVideo.playbackRate = 1;
@@ -1633,13 +1817,24 @@
     // Hide during ads — but never mid-rewind: a midroll on the (muted, hidden)
     // live stream must not take away the rewind controls and the LIVE button
     seekArea.style.display = !state.isRewinding && isAdPlaying() ? 'none' : '';
-    liveLabel?.classList.toggle('tr-live-label--at-live', !state.isRewinding);
+    const behindLive = state.isRewinding || state.pausedAt !== null;
+    liveLabel?.classList.toggle('tr-live-label--at-live', !behindLive);
 
     const total = elapsed();
     if (total <= 0) return;
 
     if (state.isRewinding && state.vodVideo) {
       const cur = state.vodVideo.currentTime;
+      const pct = Math.min(100, (cur / total) * 100);
+
+      if (seekbar) {
+        seekbar.el?.classList.remove('tr-seekbar--live');
+        seekbar.played.style.width = pct + '%';
+        seekbar.thumb.style.left = pct + '%';
+      }
+      if (curLabel) curLabel.textContent = formatTime(cur);
+    } else if (state.pausedAt !== null) {
+      const cur = Math.min(state.pausedAt, total);
       const pct = Math.min(100, (cur / total) * 100);
 
       if (seekbar) {
@@ -1763,6 +1958,7 @@
   // instead of resurrecting what this tears down
   function cleanup() {
     state.isRewinding = false;
+    state.pausedAt = null;
     state.pendingSeek = null;
     state.preloading = false;
     state.loadingRewind = false;
@@ -1772,6 +1968,7 @@
     resetPreview();
     // Pause BEFORE removing — a detached <video> keeps playing audio
     if (state.vodVideo) { state.vodVideo.pause(); state.vodVideo.remove(); state.vodVideo = null; }
+    detachPauseListener();
     unmuteNative();
     restorePlayPauseIcon();
     clearInterval(state.vodCheckInterval);

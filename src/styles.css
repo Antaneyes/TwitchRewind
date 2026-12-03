@@ -171,7 +171,8 @@
   text-align: center;
 }
 
-.tr-seekbar:hover .tr-seekbar-tooltip {
+.tr-seekbar:hover .tr-seekbar-tooltip,
+.tr-seekbar--active .tr-seekbar-tooltip {
   display: block;
 }
 

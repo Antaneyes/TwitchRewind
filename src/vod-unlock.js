@@ -43,7 +43,8 @@
         method: 'POST',
         headers: { 'Client-ID': CLIENT_ID, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          query: 'query{video(id:"' + vodId + '"){broadcastType createdAt seekPreviewsURL owner{login}}}',
+          query: 'query($id:ID!){video(id:$id){broadcastType createdAt seekPreviewsURL owner{login}}}',
+          variables: { id: vodId },
         }),
       }).then(function (r) { return r.json(); })
         .then(function (d) { return d && d.data && d.data.video; });
@@ -54,8 +55,7 @@
         .then(function (r) {
           if (!r.ok) return null;
           return r.text().then(function (txt) {
-            if (txt.indexOf('.ts') !== -1) return 'avc1.4D001E';
-            if (txt.indexOf('.mp4') !== -1) return 'avc1.4D001E';
+            if (txt.indexOf('.ts') !== -1 || txt.indexOf('.mp4') !== -1) return 'avc1.4D001E';
             return null;
           });
         })
@@ -95,36 +95,44 @@
         var login = video.owner ? video.owner.login : '';
         var createdAt = video.createdAt || '';
 
-        // Check each quality sequentially
-        var playlist = '#EXTM3U\n';
-        playlist += '#EXT-X-TWITCH-INFO:ORIGIN="s3",B="false",REGION="EU",USER-IP="0.0.0.0",SERVING-ID="na",CLUSTER="cloudfront_vod",USER-COUNTRY="US",MANIFEST-CLUSTER="cloudfront_vod"\n';
-        var bw = 8534030;
-        var idx = 0;
-
-        function next() {
-          if (idx >= QUALITIES.length) {
-            return playlist.indexOf('EXT-X-STREAM-INF') !== -1 ? playlist : null;
-          }
-          var q = QUALITIES[idx++];
+        // Probe all qualities in parallel, preserving QUALITIES order
+        var probes = QUALITIES.map(function (q) {
           var m3u8 = _buildVodUrl(domain, vodSpecialId, vodId, login, type, createdAt, q);
           return _checkQuality(m3u8).then(function (codec) {
-            if (codec) {
-              var info = QUALITY_INFO[q];
-              if (isV2) {
-                playlist += '#EXT-X-STREAM-INF:BANDWIDTH=' + bw + ',CODECS="' + codec + ',mp4a.40.2",RESOLUTION=' + info.res + ',FRAME-RATE=' + info.fps + ',STABLE-VARIANT-ID="' + q + '",IVS-NAME="' + q + '",IVS-VARIANT-SOURCE="transcode"\n';
-              } else {
-                playlist += '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + q + '",NAME="' + q + '",AUTOSELECT=YES,DEFAULT=YES\n';
-                playlist += '#EXT-X-STREAM-INF:BANDWIDTH=' + bw + ',CODECS="' + codec + ',mp4a.40.2",RESOLUTION=' + info.res + ',VIDEO="' + q + '",FRAME-RATE=' + info.fps + '\n';
-              }
-              playlist += m3u8 + '\n';
-              bw -= 100;
-            }
-            return next();
+            return codec ? { q: q, m3u8: m3u8, codec: codec } : null;
           });
-        }
+        });
 
-        return next();
+        return Promise.all(probes).then(function (results) {
+          var playlist = '#EXTM3U\n';
+          playlist += '#EXT-X-TWITCH-INFO:ORIGIN="s3",B="false",REGION="EU",USER-IP="0.0.0.0",SERVING-ID="na",CLUSTER="cloudfront_vod",USER-COUNTRY="US",MANIFEST-CLUSTER="cloudfront_vod"\n';
+          var found = false;
+
+          for (var j = 0; j < results.length; j++) {
+            var item = results[j];
+            if (!item) continue;
+            found = true;
+            var info = QUALITY_INFO[item.q];
+            if (isV2) {
+              playlist += '#EXT-X-STREAM-INF:BANDWIDTH=' + info.bw + ',CODECS="' + item.codec + ',mp4a.40.2",RESOLUTION=' + info.res + ',FRAME-RATE=' + info.fps + ',STABLE-VARIANT-ID="' + item.q + '",IVS-NAME="' + item.q + '",IVS-VARIANT-SOURCE="transcode"\n';
+            } else {
+              playlist += '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + item.q + '",NAME="' + item.q + '",AUTOSELECT=YES,DEFAULT=YES\n';
+              playlist += '#EXT-X-STREAM-INF:BANDWIDTH=' + info.bw + ',CODECS="' + item.codec + ',mp4a.40.2",RESOLUTION=' + info.res + ',VIDEO="' + item.q + '",FRAME-RATE=' + info.fps + '\n';
+            }
+            playlist += item.m3u8 + '\n';
+          }
+
+          return found ? playlist : null;
+        });
       });
+    }
+
+    function _isVodCdnPlaylist(url) {
+      return url.indexOf('.m3u8') !== -1 && (
+        url.indexOf('cloudfront') !== -1 ||
+        url.indexOf('vod-secure.twitch.tv') !== -1 ||
+        url.indexOf('vod-metro.twitch.tv') !== -1
+      );
     }
 
     self.fetch = function (input, init) {
@@ -134,7 +142,7 @@
         // Replace unmuted with muted for DMCA segments. Only rewrite successful
         // playlists: new Response() throws on statuses like 0/204, which would
         // turn a harmless error into a rejected fetch inside Twitch's player
-        if (response.ok && url.indexOf('cloudfront') !== -1 && url.indexOf('.m3u8') !== -1) {
+        if (response.ok && _isVodCdnPlaylist(url)) {
           return response.text().then(function (body) {
             return new Response(body.replace(/-unmuted/g, '-muted'), {
               status: response.status,
@@ -186,24 +194,32 @@
 
   window.Worker = class Worker extends oldWorker {
     constructor(twitchBlobUrl, options) {
+      // Only patch Twitch's IVS player worker (spawned as a blob: or amazon-ivs
+      // URL); wrapping unrelated workers in a blob breaks their relative imports.
       // If anything in the patch fails, fall back to the untouched worker —
-      // a broken patch must never take down Twitch's own player
+      // a broken patch must never take down Twitch's own player.
+      var urlStr = '' + twitchBlobUrl;
+      var shouldPatch = urlStr.indexOf('blob:') === 0 || urlStr.indexOf('amazon-ivs') !== -1;
       var patchedUrl = null;
-      try {
-        var workerString = readWorkerSource(
-          ('' + twitchBlobUrl).replaceAll("'", '%27'),
-        );
-        patchedUrl = URL.createObjectURL(
-          new Blob([WORKER_PATCH + '\n' + workerString], {
-            type: 'application/javascript',
-          }),
-        );
-      } catch (e) {
-        log('Worker patch failed, loading unpatched worker:', e);
+      if (shouldPatch) {
+        try {
+          var workerString = readWorkerSource(urlStr.replaceAll("'", '%27'));
+          patchedUrl = URL.createObjectURL(
+            new Blob([WORKER_PATCH + '\n' + workerString], {
+              type: 'application/javascript',
+            }),
+          );
+        } catch (e) {
+          log('Worker patch failed, loading unpatched worker:', e);
+        }
       }
       // Forward options (type, name, credentials) — dropping them would turn a
       // module worker into a classic one and break it
       super(patchedUrl || twitchBlobUrl, options);
+      if (patchedUrl) {
+        var toRevoke = patchedUrl;
+        setTimeout(function () { URL.revokeObjectURL(toRevoke); }, 10000);
+      }
     }
   };
 

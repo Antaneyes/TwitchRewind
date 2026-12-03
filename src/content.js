@@ -11,40 +11,55 @@
 
   // Inject into the page's MAIN world via <script> tag
   function injectScript(src) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const s = document.createElement('script');
       s.src = chrome.runtime.getURL(src);
       s.onload = () => {
         s.remove();
         resolve();
       };
+      s.onerror = () => {
+        s.remove();
+        reject(new Error(`Failed to load ${src}`));
+      };
       (document.head || document.documentElement).appendChild(s);
     });
   }
 
-  function pushToggle() {
-    chrome.storage.local.get('enabled', (data) => {
-      window.postMessage(
-        { type: 'TWITCH_REWIND_TOGGLE', enabled: data.enabled !== false },
-        '*',
-      );
+  function readEnabled() {
+    return new Promise((resolve) => {
+      chrome.storage.local.get('enabled', (data) => {
+        resolve(data.enabled !== false);
+      });
     });
   }
 
-  // Inject rewind scripts after DOM is ready, then push the initial state
+  function postToggle(enabled) {
+    document.documentElement.dataset.trEnabled = String(enabled);
+    window.postMessage(
+      { type: 'TWITCH_REWIND_TOGGLE', enabled },
+      window.location.origin,
+    );
+  }
+
+  // Read initial state before injecting inject.js so it never starts up
+  // enabled and fires a GQL lookup when the user has disabled the extension
   async function initRewind() {
-    await injectScript('lib/hls.min.js');
-    await injectScript('src/inject.js');
-    pushToggle();
+    try {
+      const enabled = await readEnabled();
+      document.documentElement.dataset.trEnabled = String(enabled);
+      await injectScript('lib/hls.min.js');
+      await injectScript('src/inject.js');
+      postToggle(enabled);
+    } catch (e) {
+      console.error('[TwitchRewind] Script injection failed:', e);
+    }
   }
 
   // Push state changes (e.g. popup toggle) back to the page script
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.enabled) {
-      window.postMessage(
-        { type: 'TWITCH_REWIND_TOGGLE', enabled: changes.enabled.newValue !== false },
-        '*',
-      );
+      postToggle(changes.enabled.newValue !== false);
     }
   });
 
