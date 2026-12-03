@@ -19,6 +19,8 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
   const FakeDate = class extends Date {
     static now() { return now; }
   };
+  const dataset = { trEnabled: 'false' };
+  const events = [];
   const sandbox = {
     console: { log() {}, error() {} },
     URL,
@@ -36,6 +38,9 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
     Error,
     parseInt,
     parseFloat,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+    },
     setTimeout: () => 0,
     clearTimeout() {},
     setInterval: () => 0,
@@ -49,8 +54,9 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
     document: {
       readyState: 'loading',
       cookie: '',
-      documentElement: { dataset: { trEnabled: 'false' } },
+      documentElement: { dataset },
       addEventListener() {},
+      dispatchEvent(ev) { events.push(ev); },
       querySelector: opts.querySelector || (() => null),
       getElementById: () => null,
     },
@@ -58,6 +64,8 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
   const helpers = vm.runInNewContext(exported, sandbox, { filename: 'src/inject.js' });
   return {
     helpers,
+    dataset,
+    events,
     setPathname: (p) => { loc.pathname = p; },
     advanceTime: (ms) => { now += ms; },
   };
@@ -374,7 +382,7 @@ describe('inject.js helpers', () => {
       closest: () => null,
       querySelectorAll: () => [],
     };
-    const { helpers: h, advanceTime } = loadInjectHelpers('/', {
+    const { helpers: h, dataset, events, advanceTime } = loadInjectHelpers('/', {
       now: startMs + 600_000, // 10 minutes into stream
       querySelector: (sel) => (sel === '.video-player__container' ? container : null),
     });
@@ -422,6 +430,18 @@ describe('inject.js helpers', () => {
     assert.equal(h.state.isRewinding, true);
     assert.equal(startedAt, 601);
     assert.equal(h.state.vodVideo.currentTime, 601);
+
+    // Exposes dataset attributes + CustomEvent for companion extensions (e.g. Overchat)
+    assert.equal(dataset.trRewinding, 'true');
+    assert.equal(dataset.trVodId, '12345');
+    assert.equal(events.at(-1)?.type, 'twitch-rewind-state');
+    assert.deepEqual(structuredClone(events.at(-1)?.detail), { rewinding: true, vodId: '12345' });
+
+    // Returning to live clears dataset attributes and emits state update
+    h.goLive();
+    assert.equal(dataset.trRewinding, undefined);
+    assert.equal(dataset.trVodId, undefined);
+    assert.deepEqual(structuredClone(events.at(-1)?.detail), { rewinding: false, vodId: '' });
   });
 });
 

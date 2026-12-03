@@ -1404,6 +1404,28 @@
     }
   }
 
+  // Expose rewind state on <html> + via CustomEvent so companion extensions
+  // running in an isolated world (e.g. Overchat) can sync chat replay and UI.
+  function publishRewindState() {
+    const ds = document.documentElement?.dataset;
+    if (!ds) return;
+    const rewinding = Boolean(state.isRewinding && state.vodId);
+    const vodId = rewinding ? String(state.vodId) : '';
+    const changed = (ds.trRewinding === 'true') !== rewinding || (ds.trVodId || '') !== vodId;
+    if (rewinding) {
+      ds.trRewinding = 'true';
+      ds.trVodId = vodId;
+    } else {
+      delete ds.trRewinding;
+      delete ds.trVodId;
+    }
+    if (changed && typeof CustomEvent === 'function' && document.dispatchEvent) {
+      document.dispatchEvent(new CustomEvent('twitch-rewind-state', {
+        detail: { rewinding, vodId },
+      }));
+    }
+  }
+
   // ─── Rewind (VOD playback) ─────────────────────────────────────────────────
 
   async function startRewind(seekTo) {
@@ -1442,6 +1464,7 @@
       showVodVideo();
       state.vodVideo.play().catch(() => {});
       state.isRewinding = true;
+      publishRewindState();
       muteNative();
       updateSeek();
       updatePlayPauseIcon();
@@ -1501,6 +1524,7 @@
 
       showVodVideo();
       state.isRewinding = true;
+      publishRewindState();
       muteNative();
       updateSeek();
     } catch (err) {
@@ -1783,6 +1807,7 @@
     state.pausedAt = null;
     state.pendingSeek = null;
     state.rewindSeq++; // cancels a rewind load still in flight
+    publishRewindState();
 
     // Pause and hide VOD video, and stop background HLS segment/playlist loading
     // (keep the parsed manifest warm for instant re-rewind via startLoad)
@@ -1978,6 +2003,7 @@
     state.vodId = null;
     state.vodCreatedAt = null;
     state.vodUrl = null;
+    publishRewindState();
   }
 
   // ─── SPA navigation ───────────────────────────────────────────────────────
