@@ -21,6 +21,7 @@
     channel: null,
     vodId: null,
     vodCreatedAt: null,
+    hiddenVod: null,     // unpublished recording of the live stream (see hiddenRecording)
     vodUrl: null,        // pre-fetched VOD playback URL
     isRewinding: false,
     hlsInstance: null,
@@ -91,7 +92,7 @@
   // hiccups in a row would tear the controls down mid-stream
   async function fetchCurrentVod(login) {
     const data = await gql({
-      query: `query($login:String!){user(login:$login){videos(first:5,sort:TIME,type:ARCHIVE){edges{node{id createdAt status}}}}}`,
+      query: `query($login:String!){user(login:$login){stream{id createdAt}videos(first:5,sort:TIME,type:ARCHIVE){edges{node{id createdAt status seekPreviewsURL}}}}}`,
       variables: { login },
     });
     const user = data?.data?.user;
@@ -99,7 +100,80 @@
     const edges = user?.videos?.edges;
     if (!Array.isArray(edges)) throw gqlError(data, 'VOD lookup');
     const recording = edges.find((e) => e?.node?.status === 'RECORDING');
-    return recording ? recording.node : null;
+    if (recording) return recording.node;
+    return user?.stream?.id && user.stream.createdAt ? hiddenRecording(login, user.stream, edges) : null;
+  }
+
+  // ─── Unpublished recordings of the live stream ────────────────────────────
+  // Some channels keep their past broadcasts but don't publish the one in
+  // progress (or hide it until it ends): the API lists no RECORDING video and
+  // stream.archiveVideo is null, yet Twitch records it to its VOD CDN all the
+  // same, under a path derived from the stream:
+  //   <sha1(login_streamId_startEpoch)[0:20]>_<login>_<streamId>_<startEpoch>
+  // The CDN host isn't derivable, so the hosts of the channel's own past VODs
+  // are tried first, then the ones Twitch is known to use.
+
+  const VOD_CDN_HOSTS = [
+    'd3stzm2eumvgb4.cloudfront.net', 'd2nvs31859zcd8.cloudfront.net',
+    'd2e2de1etea730.cloudfront.net', 'dqrpb9wgowsf5.cloudfront.net',
+    'ds0h3roq6wcgc.cloudfront.net', 'd2aba1wr3818hz.cloudfront.net',
+    'd3c27h4odz752x.cloudfront.net', 'dgeft87wbj63p.cloudfront.net',
+    'd1m7jfoe9zdc1j.cloudfront.net', 'd3vd9lfkzbru3h.cloudfront.net',
+    'd2vjef5jvl6bfs.cloudfront.net', 'd1ymi26ma8va5x.cloudfront.net',
+    'd1mhjrowxxagfy.cloudfront.net', 'ddacn6pr5v0tl.cloudfront.net',
+    'd3aqoihi2n8ty8.cloudfront.net', 'vod-secure.twitch.tv',
+    'vod-metro.twitch.tv', 'vod-pop-secure.twitch.tv',
+  ];
+
+  function hiddenRecording(login, stream, pastVods) {
+    const own = [];
+    for (const e of pastVods) {
+      try {
+        const host = new URL(e?.node?.seekPreviewsURL).host;
+        if (host && !own.includes(host)) own.push(host);
+      } catch (_) {}
+    }
+    return {
+      id: `stream-${stream.id}`, // no video id exists: a stable key per broadcast
+      createdAt: stream.createdAt,
+      hidden: { login, streamId: String(stream.id), createdAt: stream.createdAt, hosts: own },
+    };
+  }
+
+  async function sha1Hex(text) {
+    const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function hiddenRecordingPath({ login, streamId, createdAt }) {
+    const base = `${login}_${streamId}_${Math.floor(Date.parse(createdAt) / 1000)}`;
+    return `${(await sha1Hex(base)).slice(0, 20)}_${base}`;
+  }
+
+  async function probePlaylist(url) {
+    try {
+      const res = await fetchWithTimeout(url);
+      if (!res.ok) return false;
+      const txt = await res.text();
+      return txt.includes('.ts') || txt.includes('.mp4');
+    } catch (_) {
+      return false; // 403s come without CORS headers and reject
+    }
+  }
+
+  async function findHiddenVodUrl(hidden) {
+    const path = await hiddenRecordingPath(hidden);
+    const others = VOD_CDN_HOSTS.filter((h) => !hidden.hosts.includes(h));
+    for (const hosts of [hidden.hosts, others]) {
+      const urls = hosts.map((h) => `https://${h}/${path}/chunked/index-dvr.m3u8`);
+      const ok = await Promise.all(urls.map(probePlaylist));
+      const i = ok.indexOf(true);
+      if (i !== -1) {
+        log('Unpublished recording found on', hosts[i]);
+        return urls[i];
+      }
+    }
+    return null;
   }
 
   async function fetchVodToken(vodId) {
@@ -176,6 +250,8 @@
   // otherwise a direct CDN playlist (sub-only VODs). Touches no state, so
   // callers re-check staleness once after it resolves
   async function resolveVodUrl(vodId) {
+    const hidden = state.hiddenVod?.id === vodId ? state.hiddenVod.hidden : null;
+    if (hidden) return findHiddenVodUrl(hidden);
     const tok = await fetchVodToken(vodId);
     if (tok) {
       const url = vodPlaylistUrl(vodId, tok.value, tok.signature);
@@ -328,7 +404,8 @@
 
   function hookCopyUrl() {
     document.addEventListener('click', (e) => {
-      if (!state.isRewinding || !state.vodVideo || !state.vodId) return;
+      // An unpublished recording has no /videos/ page to link to
+      if (!state.isRewinding || !state.vodVideo || !state.vodId || state.hiddenVod) return;
 
       // Look for "Copy URL at..." menu item
       const item = e.target.closest('[data-a-target="player-settings-menu-item-copy-url"]');
@@ -1410,7 +1487,8 @@
     const ds = document.documentElement?.dataset;
     if (!ds) return;
     const rewinding = Boolean(state.isRewinding && state.vodId);
-    const vodId = rewinding ? String(state.vodId) : '';
+    // An unpublished recording has no video id (nor chat replay) to share
+    const vodId = rewinding && !state.hiddenVod ? String(state.vodId) : '';
     const changed = (ds.trRewinding === 'true') !== rewinding || (ds.trVodId || '') !== vodId;
     if (rewinding) {
       ds.trRewinding = 'true';
@@ -1933,10 +2011,11 @@
         const isNew = state.vodId !== vod.id;
         state.vodId = vod.id;
         state.vodCreatedAt = vod.createdAt;
+        state.hiddenVod = vod.hidden ? vod : null;
         state.vodMisses = 0;
         if (isNew) {
           // New recording (e.g. stream restarted) — drop preloaded state for the old VOD
-          log('VOD found:', vod.id);
+          log(vod.hidden ? 'Unpublished recording of the stream:' : 'VOD found:', vod.id);
           if (state.isRewinding || state.loadingRewind) goLive();
           state.vodUrl = null;
           state.hlsReady = false;
@@ -1952,6 +2031,7 @@
         if (state.vodMisses >= 2 && !state.isRewinding) {
           state.vodId = null;
           state.vodCreatedAt = null;
+          state.hiddenVod = null;
           removeControls();
           // Free what was kept for this recording: the VOD player kept warm
           // for the next rewind (its buffer) and the preview frames
@@ -2002,6 +2082,7 @@
     state.channel = null;
     state.vodId = null;
     state.vodCreatedAt = null;
+    state.hiddenVod = null;
     state.vodUrl = null;
     publishRewindState();
   }

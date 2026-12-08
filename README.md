@@ -18,6 +18,7 @@
 - **The same seekbar as Twitch's own rewind** — Twitch keeps its rewind for Turbo users and some subscribers, on Affiliate and Partner channels only; this brings the same bar to any live stream that saves its VODs, small channels included, down to the colors, thumb, time balloon and LIVE badge
 - **Previews Twitch doesn't have** — Twitch's bar only shows a time; hover this one to see the frame at that moment (one every 2 seconds), and click to rewind to exactly that frame
 - **Sub-only VODs** — watch subscriber-only VODs without subscribing
+- **Unpublished recordings** — channels that save their broadcasts but don't publish the one in progress (no VOD shows up while they're live) can still be rewound: the recording is found straight on Twitch's VOD CDN
 
 ## Installation
 

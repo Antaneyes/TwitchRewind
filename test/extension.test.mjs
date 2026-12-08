@@ -11,7 +11,7 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
   const src = fs.readFileSync(path.join(ROOT, 'src/inject.js'), 'utf8');
   const exported = src.replace(
     /\}\)\(\);\s*$/,
-    `return { state, formatTime, selectQualityLevel, parseMediaPlaylist, avcKeyframe, tsKeyframe, mp4Boxes, mp4Init, mp4Keyframe, mp4VideoFragment, channelFromUrl, buildDirectVodUrl, syncFfzAudio, onNativePause, onNativePlay, goLive };\n})();`,
+    `return { state, formatTime, selectQualityLevel, parseMediaPlaylist, avcKeyframe, tsKeyframe, mp4Boxes, mp4Init, mp4Keyframe, mp4VideoFragment, channelFromUrl, buildDirectVodUrl, hiddenRecording, hiddenRecordingPath, syncFfzAudio, onNativePause, onNativePlay, goLive };\n})();`,
   );
 
   const loc = { pathname };
@@ -26,6 +26,8 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
     URL,
     URLSearchParams,
     Uint8Array,
+    TextEncoder,
+    crypto: globalThis.crypto,
     Map,
     Set,
     Date: FakeDate,
@@ -290,6 +292,19 @@ describe('inject.js helpers', () => {
     assert.equal(kf.codec, 'avc1.640028');
     assert.equal(kf.ticks, 180000);
     assert.deepEqual(Array.from(kf.data), [0xde, 0xad, 0xbe, 0xef]);
+  });
+
+  it('hiddenRecording derives the CDN path of an unpublished live recording', async () => {
+    const { helpers } = loadInjectHelpers();
+    const vod = helpers.hiddenRecording('abby_', { id: 318483098595, createdAt: '2026-11-26T12:24:16Z' }, [
+      { node: { seekPreviewsURL: 'https://d3stzm2eumvgb4.cloudfront.net/x/storyboards/1-info.json' } },
+      { node: { seekPreviewsURL: 'https://d3stzm2eumvgb4.cloudfront.net/y/storyboards/2-info.json' } },
+      { node: { seekPreviewsURL: null } },
+    ]);
+    assert.equal(vod.id, 'stream-318483098595');
+    assert.deepEqual([...vod.hidden.hosts], ['d3stzm2eumvgb4.cloudfront.net']);
+    // Path of a real (published) VOD of that broadcast
+    assert.equal(await helpers.hiddenRecordingPath(vod.hidden), 'e013a02297fd13cad55a_abby__318483098595_1795695856');
   });
 
   it('syncFfzAudio routes vodVideo through FFZ compressor, handles bypass toggle and AudioContext reset', () => {
