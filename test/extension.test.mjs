@@ -11,7 +11,7 @@ function loadInjectHelpers(pathname = '/', opts = {}) {
   const src = fs.readFileSync(path.join(ROOT, 'src/inject.js'), 'utf8');
   const exported = src.replace(
     /\}\)\(\);\s*$/,
-    `return { state, formatTime, selectQualityLevel, parseMediaPlaylist, avcKeyframe, tsKeyframe, mp4Boxes, mp4Init, mp4Keyframe, mp4VideoFragment, channelFromUrl, buildDirectVodUrl, hiddenRecording, hiddenRecordingPath, syncFfzAudio, onNativePause, onNativePlay, goLive };\n})();`,
+    `return { state, formatTime, selectQualityLevel, parseMediaPlaylist, avcKeyframe, tsKeyframe, mp4Boxes, mp4Init, mp4Keyframe, mp4VideoFragment, channelFromUrl, buildDirectVodUrl, hiddenRecording, hiddenRecordingPath, syncFfzAudio, onNativePause, onNativePlay, notePauseIntent, goLive };\n})();`,
   );
 
   const loc = { pathname };
@@ -422,8 +422,36 @@ describe('inject.js helpers', () => {
       pause() {},
     };
 
-    // Pause at 600s, resume after 1s -> stays live (no rewind)
+    const button = { closest: () => ({}) };
+    const viewerPause = () => {
+      h.notePauseIntent({ type: 'click', target: button });
+      h.onNativePause();
+    };
+
+    // The player pausing by itself (stall, reconnect) -> recovers live, no rewind
     h.onNativePause();
+    assert.equal(h.state.pausedAt, null);
+    h.onNativePlay();
+    assert.equal(h.state.isRewinding, false);
+
+    // Same when a click to resume precedes the player's own pause
+    nv.paused = true;
+    h.notePauseIntent({ type: 'click', target: button });
+    nv.paused = false;
+    h.onNativePause();
+    assert.equal(h.state.pausedAt, null);
+
+    // Typing in chat is not a pause request; the K shortcut is
+    h.notePauseIntent({ type: 'keydown', key: 'k', target: { tagName: 'TEXTAREA' } });
+    h.onNativePause();
+    assert.equal(h.state.pausedAt, null);
+    h.notePauseIntent({ type: 'keydown', key: 'k', target: { tagName: 'BODY' } });
+    h.onNativePause();
+    assert.equal(h.state.pausedAt, 600);
+    h.onNativePlay();
+
+    // Pause at 600s, resume after 1s -> stays live (no rewind)
+    viewerPause();
     assert.equal(h.state.pausedAt, 600);
     advanceTime(1000);
     h.onNativePlay();
@@ -431,13 +459,13 @@ describe('inject.js helpers', () => {
     assert.equal(h.state.isRewinding, false);
 
     // Pause at 601s, click goLive -> clears pausedAt, stays live
-    h.onNativePause();
+    viewerPause();
     assert.equal(h.state.pausedAt, 601);
     h.goLive();
     assert.equal(h.state.pausedAt, null);
 
     // Pause at 601s, wait 30s, resume -> starts rewind right at 601s
-    h.onNativePause();
+    viewerPause();
     assert.equal(h.state.pausedAt, 601);
     advanceTime(30_000);
     h.onNativePlay();

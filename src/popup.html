@@ -78,12 +78,41 @@
       color: #757580;
       line-height: 1.4;
     }
+    .perm {
+      display: none;
+      margin-bottom: 12px;
+      padding: 10px;
+      background: #2b1d0e;
+      border: 1px solid #e5a33a;
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.4;
+      color: #f5d9a8;
+    }
+    .perm.visible { display: block; }
+    .perm button {
+      margin-top: 8px;
+      width: 100%;
+      padding: 6px 10px;
+      background: #9147ff;
+      color: #fff;
+      border: 0;
+      border-radius: 4px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .perm button:hover { background: #772ce8; }
   </style>
 </head>
 <body>
   <div class="header">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
     <h1>Twitch Rewind</h1>
+  </div>
+  <div class="perm" id="perm">
+    Twitch Rewind doesn't have access to twitch.tv, so it only runs after you open this popup.
+    <button type="button" id="grant">Allow on twitch.tv</button>
   </div>
   <div class="row">
     <span class="label">Enable rewind</span>

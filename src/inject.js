@@ -1839,10 +1839,39 @@
   // Pausing a live stream records the stream time; resuming switches into
   // rewind at that timestamp instead of jumping straight to the live edge.
 
+  // Only pauses the viewer asked for count: Twitch's player also pauses and
+  // resumes the <video> by itself when the stream stalls or reconnects, and
+  // that must recover to the live edge, not drop into the VOD.
+
   const MIN_PAUSE_REWIND_SEC = 2;
+  const PAUSE_INTENT_MS = 1000; // a pause this soon after the viewer's input is theirs
   let pauseListenerVideo = null;
+  let pauseIntentAt = -Infinity;
+
+  function notePauseIntent(e) {
+    if (e.type === 'keydown') {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return;
+      if (e.key !== ' ' && (e.key || '').toLowerCase() !== 'k' && e.key !== 'MediaPlayPause') return;
+    } else if (!e.target.closest?.('[data-a-target="player-play-pause-button"], [data-a-target="player-overlay-click-handler"], video')) {
+      return;
+    }
+    // On an already paused video the input means "play"
+    const nv = twitchVideo();
+    if (nv && !nv.paused) pauseIntentAt = Date.now();
+  }
+
+  function hookPauseIntent() {
+    // Capture phase: runs before Twitch's own handlers pause the video
+    document.addEventListener('click', notePauseIntent, true);
+    document.addEventListener('keydown', notePauseIntent, true);
+  }
 
   function onNativePause() {
+    const byViewer = Date.now() - pauseIntentAt <= PAUSE_INTENT_MS;
+    pauseIntentAt = -Infinity;
+    if (!byViewer) return;
     if (!state.enabled || !state.vodId || state.isRewinding || state.loadingRewind || isAdPlaying()) return;
     const t = elapsed();
     if (t <= 0) return;
@@ -2165,6 +2194,7 @@
     hookQualityMenu();
     hookVolumeSlider();
     hookNativeButtons();
+    hookPauseIntent();
     hookSpeedMenu();
     hookCopyUrl();
     document.addEventListener('mousemove', onDocMouseMove);
